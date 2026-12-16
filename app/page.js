@@ -14,6 +14,8 @@ import {
 } from "firebase/firestore";
 import { generarReportePorArea, generarReporteConsolidadoGlobal, generarReporteActividadDiaPDF } from "../lib/exportarReporte";
 import { generarReporteExcelPorArea, generarListaSeparadoresExcel } from "../lib/exportarExcel";
+import { generarListaPlanosZip, esCarpetaDeListaPlanos } from "../lib/exportarPlanos";
+import { clasificarHojaMm } from "../lib/formatosHoja";
 import { LOGO_PUNO_BASE64 } from "../lib/logoPuno";
 import {
   getAuth,
@@ -147,6 +149,9 @@ export default function Page() {
   const [menuSeparadoresAbierto, setMenuSeparadoresAbierto] = useState(false);
   const [exportandoSeparadores, setExportandoSeparadores] = useState(null);
   const [exportandoGlobal, setExportandoGlobal] = useState(false);
+  const [menuPlanosAbierto, setMenuPlanosAbierto] = useState(false);
+  const [exportandoPlanos, setExportandoPlanos] = useState(null); // "área|docx" mientras se genera
+  const [progresoPlanos, setProgresoPlanos] = useState(null); // { hechos, total } mientras se miden los PDFs de planos
   const [modoPresentacion, setModoPresentacion] = useState(false);
   const [slidePresentacion, setSlidePresentacion] = useState(0);
   const [carruselPausado, setCarruselPausado] = useState(false);
@@ -244,6 +249,104 @@ export default function Page() {
       alert(`No se pudo generar el Excel: ${err.message}`);
     } finally {
       setExportandoExcelArea(null);
+    }
+  }
+
+  // Mide el formato REAL (A4…A0) y lee el rótulo (N° de lámina, nombre, bloque) de
+  // los PDFs de planos que aún no se analizaron, vía /api/analizar-formatos (que
+  // guarda el resultado en la carpeta, así cada PDF se mide UNA sola vez).
+  // Devuelve las carpetas con esos datos ya mezclados.
+  async function analizarFormatosPendientes(carpetasDelArea, setProgreso, soloCarpeta = null, conRotulo = true) {
+    const LIMITE_BYTES = 200 * 1024 * 1024; // PDFs de hasta 200 MB
+    const UMBRAL_GRANDE = 10 * 1024 * 1024; // los PDFs grandes se analizan de a uno
+    const pendientes = [];
+    for (const c of carpetasDelArea) {
+      if (soloCarpeta && !soloCarpeta(c)) continue;
+      for (const a of c.archivos || []) {
+        const analizadoConMetodoViejoConRaros =
+          a.tipo === "pdf" &&
+          a.formatos &&
+          a.vFormato !== 4 &&
+          (Array.isArray(a.tamanos)
+            ? a.tamanos.some((t) => !clasificarHojaMm(t.mm[0], t.mm[1]).exacto)
+            : Array.isArray(a.aprox) && a.aprox.length > 0);
+        if (
+          a.tipo === "pdf" &&
+          a.id &&
+          (!a.formatos || analizadoConMetodoViejoConRaros || (conRotulo && (a.vRotulo || 0) < 2)) &&
+          (a.size == null || a.size <= LIMITE_BYTES) &&
+          (!a.errorFormato || /demasiado/.test(a.errorFormato)) // errores permanentes (dañado, protegido) no se reintentan
+        ) {
+          pendientes.push({ carpetaId: c.id, fileId: a.id, grande: !!(a.size && a.size > UMBRAL_GRANDE) });
+        }
+      }
+    }
+    const analizados = {};
+    if (pendientes.length > 0) {
+      const TANDA = 8;
+      const normales = pendientes.filter((p) => !p.grande);
+      const grandes = pendientes.filter((p) => p.grande);
+      const tandas = [];
+      for (let i = 0; i < normales.length; i += TANDA) tandas.push(normales.slice(i, i + TANDA));
+      for (const g of grandes) tandas.push([g]);
+      let hechos = 0;
+      for (const tanda of tandas) {
+        setProgreso({ hechos, total: pendientes.length, grande: tanda.length === 1 && tanda[0].grande });
+        try {
+          const resp = await fetch("/api/analizar-formatos", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ items: tanda.map(({ carpetaId, fileId }) => ({ carpetaId, fileId })), conRotulo }),
+          });
+          const data = await resp.json();
+          if (data && data.ok && data.resultados) {
+            for (const [fileId, r] of Object.entries(data.resultados)) {
+              if (!r) continue;
+              if (r.error) analizados[fileId] = { errorFormato: r.error };
+              else analizados[fileId] = { ...r, errorFormato: null };
+            }
+          }
+        } catch {
+          // se sigue con la siguiente tanda; los que fallen usarán el nombre
+        }
+        hechos += tanda.length;
+      }
+    }
+    if (Object.keys(analizados).length === 0) return carpetasDelArea;
+    return carpetasDelArea.map((c) => ({
+      ...c,
+      archivos: (c.archivos || []).map((a) => (analizados[a.id] ? { ...a, ...analizados[a.id] } : a)),
+    }));
+  }
+
+  // Relación de planos: un archivo por especialidad (Word o PDF), todo en un ZIP.
+  async function handleExportarListaPlanos(areaNombre, carpetasDelArea, formato) {
+    setExportandoPlanos(`${areaNombre}|${formato}`);
+    setMenuPlanosAbierto(false);
+    setProgresoPlanos(null);
+    try {
+      const carpetasListas = await analizarFormatosPendientes(
+        carpetasDelArea,
+        setProgresoPlanos,
+        (c) => esCarpetaDeListaPlanos(c.ruta),
+        true
+      );
+      setProgresoPlanos(null);
+      const resumen = await generarListaPlanosZip(areaNombre, carpetasListas, formato);
+      if (resumen.totalPlanos === 0) {
+        alert(`No se encontraron PDFs dentro de carpetas de PLANOS en "${areaNombre}".`);
+      } else if (resumen.avisos.length > 0) {
+        const lista = resumen.avisos.slice(0, 12).map((x) => `• ${x}`).join("\n");
+        const mas = resumen.avisos.length > 12 ? `\n… y ${resumen.avisos.length - 12} más` : "";
+        alert(
+          `Relación de planos generada: ${resumen.totalPlanos} planos en ${resumen.totalEspecialidades} especialidad(es).\n\nRevisa estos casos:\n${lista}${mas}`
+        );
+      }
+    } catch (err) {
+      alert(`No se pudo generar la relación de planos: ${err.message}`);
+    } finally {
+      setProgresoPlanos(null);
+      setExportandoPlanos(null);
     }
   }
 
@@ -862,6 +965,86 @@ export default function Page() {
                     >
                       📊 {exportandoSeparadores === a ? `Generando ${a}...` : a}
                     </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* BOTÓN — Relación de planos por especialidad (turquesa): Word o PDF, ZIP con un archivo por especialidad */}
+            <div style={{ position: "relative" }}>
+              <button
+                onClick={() => setMenuPlanosAbierto((v) => !v)}
+                disabled={!!exportandoPlanos}
+                style={{
+                  fontSize: 13,
+                  fontWeight: 800,
+                  padding: "14px 18px",
+                  borderRadius: 14,
+                  border: "2px solid #3FB6BE",
+                  background: "linear-gradient(135deg,#0F3A3F,#141c24)",
+                  color: "#C6F1F3",
+                  cursor: exportandoPlanos ? "wait" : "pointer",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  whiteSpace: "nowrap",
+                  boxShadow: "0 0 16px rgba(63,182,190,.35)",
+                  letterSpacing: 0.2,
+                }}
+                title="Relación de planos: un archivo por especialidad (ORDEN, CÓDIGO, NOMBRE DE PLANO, N° DE LÁMINA, FORMATO, CARPETA) en Word o PDF"
+              >
+                <span style={{ fontSize: 16 }}>📐</span>
+                {exportandoPlanos
+                  ? progresoPlanos
+                    ? `MIDIENDO PLANOS ${Math.min(progresoPlanos.hechos + 1, progresoPlanos.total)}/${progresoPlanos.total}${progresoPlanos.grande ? " (PDF grande)" : ""}...`
+                    : "GENERANDO LISTA DE PLANOS..."
+                  : "EXPORTAR LISTA DE PLANOS"}
+                <span style={{ fontSize: 11, opacity: 0.8 }}>{menuPlanosAbierto ? "▲" : "▼"}</span>
+              </button>
+
+              {menuPlanosAbierto && (
+                <div
+                  style={{
+                    position: "absolute",
+                    top: "calc(100% + 6px)",
+                    left: 0,
+                    zIndex: 50,
+                    background: "#0A2427",
+                    border: "2px solid #3FB6BE",
+                    borderRadius: 12,
+                    minWidth: 300,
+                    boxShadow: "0 8px 24px rgba(0,0,0,.5)",
+                    overflow: "hidden",
+                  }}
+                >
+                  <div style={{ padding: "9px 14px", fontSize: 11, fontWeight: 700, color: "#C6F1F3", borderBottom: "1px solid #3FB6BE55", textTransform: "uppercase", letterSpacing: 0.5 }}>
+                    Elige la carpeta madre · un archivo por especialidad (ZIP)
+                  </div>
+                  {areas.map((a) => (
+                    <div key={a} style={{ display: "flex", alignItems: "center", gap: 8, padding: "9px 14px", borderBottom: "1px solid #3FB6BE22" }}>
+                      <span style={{ flex: 1, fontSize: 13, fontWeight: 600, color: "#C6F1F3" }}>📐 {a}</span>
+                      {[["docx", "DOCX"], ["pdf", "PDF"]].map(([fmt, etiqueta]) => (
+                        <button
+                          key={fmt}
+                          onClick={() => handleExportarListaPlanos(a, carpetasPorArea[a] || [], fmt)}
+                          disabled={!!exportandoPlanos}
+                          style={{
+                            fontSize: 12,
+                            fontWeight: 800,
+                            padding: "6px 12px",
+                            borderRadius: 8,
+                            border: "1px solid #3FB6BE",
+                            background: "#3FB6BE22",
+                            color: "#C6F1F3",
+                            cursor: exportandoPlanos ? "not-allowed" : "pointer",
+                          }}
+                          onMouseEnter={(e) => (e.currentTarget.style.background = "#3FB6BE55")}
+                          onMouseLeave={(e) => (e.currentTarget.style.background = "#3FB6BE22")}
+                        >
+                          {etiqueta}
+                        </button>
+                      ))}
+                    </div>
                   ))}
                 </div>
               )}
