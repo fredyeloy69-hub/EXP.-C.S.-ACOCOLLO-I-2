@@ -282,8 +282,29 @@ export default function Page() {
       }
     }
     const analizados = {};
+    // Pide el análisis de una tanda de PDFs y anota lo que respondió el servidor.
+    async function pedirTanda(tanda) {
+      try {
+        const resp = await fetch("/api/analizar-formatos", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ items: tanda.map(({ carpetaId, fileId }) => ({ carpetaId, fileId })), conRotulo }),
+        });
+        const data = await resp.json();
+        if (data && data.ok && data.resultados) {
+          for (const [fileId, r] of Object.entries(data.resultados)) {
+            if (!r) continue; // se pasó del tiempo: se reintenta abajo
+            if (r.error) analizados[fileId] = { errorFormato: r.error };
+            else analizados[fileId] = { ...r, errorFormato: null };
+          }
+        }
+      } catch {
+        // se sigue con la siguiente tanda; los que fallen se reintentan abajo
+      }
+    }
     if (pendientes.length > 0) {
-      const TANDA = 8;
+      // Con lectura de rótulo cada PDF pesa más: tandas de 4 (en vez de 8) para no pasarse del tiempo.
+      const TANDA = conRotulo ? 4 : 8;
       const normales = pendientes.filter((p) => !p.grande);
       const grandes = pendientes.filter((p) => p.grande);
       const tandas = [];
@@ -292,26 +313,23 @@ export default function Page() {
       let hechos = 0;
       for (const tanda of tandas) {
         setProgreso({ hechos, total: pendientes.length, grande: tanda.length === 1 && tanda[0].grande });
-        try {
-          const resp = await fetch("/api/analizar-formatos", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ items: tanda.map(({ carpetaId, fileId }) => ({ carpetaId, fileId })), conRotulo }),
-          });
-          const data = await resp.json();
-          if (data && data.ok && data.resultados) {
-            for (const [fileId, r] of Object.entries(data.resultados)) {
-              if (!r) continue;
-              if (r.error) analizados[fileId] = { errorFormato: r.error };
-              else analizados[fileId] = { ...r, errorFormato: null };
-            }
-          }
-        } catch {
-          // se sigue con la siguiente tanda; los que fallen usarán el nombre
-        }
+        await pedirTanda(tanda);
         hechos += tanda.length;
       }
+      // Reintento: los PDFs que no respondieron a tiempo se piden DE A UNO, con
+      // todo el minuto del servidor para cada uno (hasta 2 rondas).
+      for (let ronda = 0; ronda < 2; ronda++) {
+        const faltan = pendientes.filter((p) => !analizados[p.fileId]);
+        if (faltan.length === 0) break;
+        let listos = pendientes.length - faltan.length;
+        for (const p of faltan) {
+          setProgreso({ hechos: listos, total: pendientes.length, grande: true });
+          await pedirTanda([p]);
+          listos += 1;
+        }
+      }
     }
+
     if (Object.keys(analizados).length === 0) return carpetasDelArea;
     return carpetasDelArea.map((c) => ({
       ...c,
