@@ -392,6 +392,42 @@ function detectarCombosEditablePdf(nodes) {
   return resultadoPorId;
 }
 
+// Firestore NO acepta más de 500 operaciones en un solo lote. Si se escribían
+// más (ej. la primera sync tras agregar campos nuevos reescribe todas las
+// carpetas) el commit fallaba entero y el dashboard se quedaba con datos viejos
+// (carpetas "vacías" que ya tenían archivos). Este lote parte las operaciones
+// en varios lotes de 400 y los confirma EN ORDEN (la última operación — el
+// snapshot — solo se guarda si todas las anteriores salieron bien).
+function crearLoteEscritura(db) {
+  const lotes = [];
+  let actual = db.batch();
+  let n = 0;
+  const siguiente = () => {
+    if (n >= 400) {
+      lotes.push(actual);
+      actual = db.batch();
+      n = 0;
+    }
+  };
+  return {
+    set(ref, data, opciones) {
+      siguiente();
+      if (opciones) actual.set(ref, data, opciones);
+      else actual.set(ref, data);
+      n++;
+    },
+    delete(ref) {
+      siguiente();
+      actual.delete(ref);
+      n++;
+    },
+    async commit() {
+      if (n > 0) lotes.push(actual);
+      for (const l of lotes) await l.commit();
+    },
+  };
+}
+
 export async function runSync() {
   const rootId = process.env.DRIVE_ROOT_FOLDER_ID;
   const t0 = Date.now();
@@ -658,7 +694,7 @@ export async function runSync() {
   }
 
   // --- Escribir eventos en el log de auditoria ---
-  const batch = adminDb.batch();
+  const batch = crearLoteEscritura(adminDb); // Firestore admite máx. 500 operaciones por lote: se parte solo
   for (const evento of eventos) {
     const ref = adminDb.collection("eventos").doc();
     batch.set(ref, evento);
